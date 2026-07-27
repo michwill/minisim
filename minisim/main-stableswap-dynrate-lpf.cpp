@@ -271,8 +271,16 @@ struct Trader {
         this->price_oracle = p0;
         this->last_price   = p0;
         this->dx = D * 1e-8L;
-        this->xcp_profit = 1.L;
-        this->xcp_profit_real = 1.L;
+        // Pool starts with a pre-existing profit reserve: the accumulated profit is
+        // 2 * initial_profit_reserve on top of the fresh-pool level of 1. Default 0 = fresh pool.
+        // The reserve this buys is (xcp_profit_0 - 1) * (1 - lp_profit_fraction), i.e. the amount
+        // by which xcp_profit_real may exceed the LPs' claim before repegging has to stop; the
+        // factor 2 makes that exactly initial_profit_reserve when lp_profit_fraction = 0.5.
+        this->initial_profit_reserve = jconf.contains("initial_profit_reserve")
+            ? money(jconf["initial_profit_reserve"]) : 0.L;
+        this->xcp_profit_0 = 1.L + 2.L * this->initial_profit_reserve;
+        this->xcp_profit = this->xcp_profit_0;
+        this->xcp_profit_real = this->xcp_profit_0;
         this->not_adjusted = false;
         this->t = 0;
 
@@ -390,6 +398,8 @@ struct Trader {
     money dx;
     money xcp_profit;
     money xcp_profit_real;
+    money initial_profit_reserve;
+    money xcp_profit_0;    // xcp_profit at t = 0, = 2 * initial_profit_reserve
     // Dynamic fee state
     money F;               // free parameter of the optimizer
     money T_xcp_ema;       // EMA time constant for xcp_profit, seconds
@@ -562,7 +572,11 @@ void Trader::simulate(simulation_data *simdata, extra_data *extdata) {
     long double last_time_tweak_price = 0;
     const size_t total_elements = simdata->test_data->size();
     const trade_data* mapped_data = simdata->test_data->array();
-    money xcp_profit_real_prev = 1.L;
+    // Growth is reported relative to the state at t = 0, which is not 1 when the pool starts
+    // with a profit reserve. The pool *mechanics* (repeg budget) keep using absolute levels;
+    // only the reported APY / APR are anchored here.
+    const money ideal_vp_0 = xcp_profit_0 * lp_profit_fraction + (1.L - lp_profit_fraction);
+    money xcp_profit_real_prev = ideal_vp_0;
     money xcp_profit_real_adj = 1.L;
     money slippage = 0;
     money imbalance = 0;
@@ -721,10 +735,10 @@ void Trader::simulate(simulation_data *simdata, extra_data *extdata) {
 
         total_vol          += vol;
         imbalance_integral += (1.L - bal_mul) * last_time;  // last_time is dt here
-        long double ARU_x = ideal_vp;
+        long double ARU_x = ideal_vp / ideal_vp_0;
         long double ARU_y = (86400.L * 365.L / (d.t - start_t + 1.L));
         APY         = powl(ARU_x, ARU_y) - 1.L;
-        APY_boost   = powl(ideal_vp            / this->boost_integral, ARU_y) - 1.L;
+        APY_boost   = powl(ARU_x             / this->boost_integral, ARU_y) - 1.L;
         APY_boost_2 = powl(xcp_profit_real_adj / this->boost_integral, ARU_y) - 1.L;
         // Moving 1-month window geometric-mean APR
         xcp_history.push_back({d.t, xcp_profit_real_adj / this->boost_integral});
@@ -749,7 +763,7 @@ void Trader::simulate(simulation_data *simdata, extra_data *extdata) {
                        last,
                        state.amm.price.py,
                        total_vol,
-                       (xcp_profit_real - 1.) / (xcp_profit - 1.L),
+                       (xcp_profit_real - xcp_profit_0) / (xcp_profit - xcp_profit_0),
                        xcp_profit_real,
                        APY * 100.L,
                        tw_apr * 100.L,
@@ -766,7 +780,7 @@ void Trader::simulate(simulation_data *simdata, extra_data *extdata) {
                     state.amm.xs.y,
                     price_oracle[b] / price_oracle[a],
                     state.amm.price[1],
-                    xcp_profit_real - 1.0,
+                    xcp_profit_real - xcp_profit_0,
                     xcp_profit,
                     d.open, d.high, d.low, d.close,
                     local_boost_rate);
