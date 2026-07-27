@@ -275,13 +275,64 @@ struct Trader {
         this->xcp_profit_real = 1.L;
         this->not_adjusted = false;
         this->t = 0;
+
+        // Dynamic fee (see fee_2()). F <= 0 (or absent) keeps the classic fee.
+        this->F = jconf.contains("F") ? money(jconf["F"]) : 0.L;
+        this->T_xcp_ema = jconf.contains("T_xcp_ema") ? money(jconf["T_xcp_ema"]) : 86400.L;
+        this->xcp_profit_ema = this->xcp_profit;
+        this->xcp_profit_prev = this->xcp_profit;
+        this->t_xcp_ema = 0;
     }
 
-    auto fee_2(const AMMState& state) {
+    // Classic fee: mid_fee .. out_fee depending on how imbalanced the pool is
+    money fee_classic_2(const AMMState& state) const {
         TokensXP xp;
         state.getXP(xp);
         auto f = reduction_coefficient_2(xp, fee_gamma);
         return (mid_fee * f + out_fee * (1.L - f));
+    }
+
+    // Dynamic fee on top of the classic one, solved self-consistently: the fee fed into
+    // eps is the same one that comes out. With
+    //   C       = (xcp_profit - ema(xcp_profit, T_xcp_ema)) / xcp_profit * 2 * F / A
+    //   eps(f)  = C / f^2
+    //   f       = eps / (1 + eps) * fee_classic
+    // eliminating eps gives f * (f^2 + C) = C * fee_classic, i.e. the cubic
+    //   f^3 + C*f - C*fee_classic = 0
+    // On [0, fee_classic] the left-hand side f*(f^2 + C) grows from 0 while C*(fee_classic - f)
+    // falls to 0, so the root exists, is unique and lies strictly inside - which is also why no
+    // (fee + 1e-5) guard is needed here: f = 0 is not reachable for C > 0. The discriminant of
+    // the depressed cubic is positive (p = C > 0), so Cardano gives the single real root.
+    // Fixed-point iteration on the same equations would NOT find it: the iteration map
+    // g(f) = C*fee_classic / (f^2 + C) has g'(root) = -2 * (1 - root/fee_classic), so it only
+    // converges when root > fee_classic / 2 (eps > 1) and oscillates below that.
+    // C <= 0 (no profit above the EMA yet, or a loss) falls back to the classic fee: returning
+    // 0 there would stop profit generation and lock C at 0 forever.
+    money fee_2(const AMMState& state) const {
+        const money fee_classic = fee_classic_2(state);
+        if (F <= 0) return fee_classic;  // dynamic fee disabled
+        const money C = (xcp_profit - xcp_profit_ema) / xcp_profit * 2.L * F / curve.A;
+        if (C <= 0) return fee_classic;
+        const money h = C * fee_classic / 2.L;              // = -q/2
+        const money u = cbrtl(h + sqrtl(h * h + C * C * C / 27.L));
+        // The second Cardano term cbrt(h - sqrt(...)) is written as (-C/3)/u (the product of
+        // the two cube roots is cbrt(-C^3/27)) to avoid cancellation when C^3/27 << h^2
+        return u - C / (3.L * u);
+    }
+
+    // Advance the xcp_profit EMA. It is fed with xcp_profit as it was at the previous update
+    // (i.e. before the trades of this iteration), so that the profit made since then counts in
+    // full in the (xcp_profit - ema) numerator instead of being partially absorbed by the EMA.
+    void update_xcp_ema_2(u64 t) {
+        if (F <= 0) return;
+        if (t_xcp_ema == 0) {
+            t_xcp_ema = t;
+        } else if (t > t_xcp_ema) {
+            const money alpha = expl(-(money)(t - t_xcp_ema) / T_xcp_ema);
+            xcp_profit_ema = xcp_profit_prev * (1.L - alpha) + xcp_profit_ema * alpha;
+            t_xcp_ema = t;
+        }
+        xcp_profit_prev = xcp_profit;
     }
 
     money step_for_price_2(AMMState& state, money p_min, money p_max, money vol, money ext_vol);
@@ -339,6 +390,12 @@ struct Trader {
     money dx;
     money xcp_profit;
     money xcp_profit_real;
+    // Dynamic fee state
+    money F;               // free parameter of the optimizer
+    money T_xcp_ema;       // EMA time constant for xcp_profit, seconds
+    money xcp_profit_ema;
+    money xcp_profit_prev; // xcp_profit at the previous EMA update
+    u64 t_xcp_ema;         // time of the previous EMA update (0 = not started)
     money adjustment_step;
     money allowed_extra_profit;
     int log;
@@ -739,6 +796,10 @@ void Trader::simulate(simulation_data *simdata, extra_data *extdata) {
 
 void Trader::tweak_price_2(const FullAMMState& oldstate, FullAMMState& state, u64 t, money spot_prev) {
     const int N = 2;
+
+    // The EMA only moves when there were trades (or on the hourly forced repeg),
+    // which is exactly when tweak_price_2() is called
+    update_xcp_ema_2(t);
 
     // --- Feed the EMA with the pool's own spot (pre-fee marginal price),
     //     coin0 per coin1, computed at the current state.
