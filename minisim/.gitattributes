@@ -1,0 +1,2 @@
+data/2024[[:space:]]-[[:space:]]2026[[:space:]]July/btcusdt-2024-July2026.json.xz filter=lfs diff=lfs merge=lfs -text
+xcpfee-scan-test/03.[[:space:]]fee-F,[[:space:]]T_xcp_ema[[:space:]]6300[[:space:]]A5/releverage/detailed-output.json.xz filter=lfs diff=lfs merge=lfs -text
